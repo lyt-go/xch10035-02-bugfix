@@ -19,6 +19,11 @@ class Store:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
             )
+            # 首测评估回执独立成表：一份回执对应一条首测申请，JSON 文档整体序列化。
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS first_assess_applications ("
+                "receipt_no TEXT PRIMARY KEY, record TEXT NOT NULL)"
+            )
             db.executemany(
                 "INSERT OR IGNORE INTO modules VALUES (?,?)",
                 [
@@ -51,6 +56,54 @@ class Store:
             "SELECT records FROM modules WHERE name=?", (module,)
         ).fetchone()
         return json.loads(row[0]) if row else []
+
+    def list_first_assess(self) -> list[dict]:
+        """读取全部首测评估回执（按入库顺序）。"""
+        with closing(self.connect()) as db:
+            rows = db.execute(
+                "SELECT record FROM first_assess_applications ORDER BY rowid"
+            ).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    def get_first_assess(self, receipt_no: str) -> dict | None:
+        with closing(self.connect()) as db:
+            row = db.execute(
+                "SELECT record FROM first_assess_applications WHERE receipt_no=?",
+                (receipt_no,),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    @contextmanager
+    def first_assess_tx(self):
+        """首测回执的串行读-改-写事务（BEGIN IMMEDIATE 防并发丢更新）。
+
+        yield 出全部回执文档列表，调用方在列表上就地修改；退出时整体写回。
+        """
+        with closing(self.connect()) as db, db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS first_assess_applications ("
+                "receipt_no TEXT PRIMARY KEY, record TEXT NOT NULL)"
+            )
+            db.execute("BEGIN IMMEDIATE")
+            docs = [
+                json.loads(row[0])
+                for row in db.execute(
+                    "SELECT record FROM first_assess_applications ORDER BY rowid"
+                ).fetchall()
+            ]
+            try:
+                yield docs
+                db.execute("DELETE FROM first_assess_applications")
+                db.executemany(
+                    "INSERT INTO first_assess_applications (receipt_no, record) VALUES (?,?)",
+                    [
+                        (doc["receipt_no"], json.dumps(doc, ensure_ascii=False))
+                        for doc in docs
+                    ],
+                )
+            except Exception:
+                db.rollback()
+                raise
 
     def module_names(self):
         return sorted(SEED_ROWS)

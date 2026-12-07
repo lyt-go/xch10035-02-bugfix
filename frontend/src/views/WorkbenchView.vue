@@ -15,6 +15,11 @@
       </div>
     </header>
 
+    <p v-if="notice" class="notice-banner" :class="notice.kind" data-testid="action-notice" role="status">
+      <span>{{ notice.text }}</span>
+      <button class="link" type="button" data-testid="notice-close" @click="notice = null">关闭</button>
+    </p>
+
     <div class="stat-row">
       <article v-for="item in stats" :key="item.label" class="stat-card">
         <span class="stat-label">{{ item.label }}</span>
@@ -27,6 +32,13 @@
         {{ item.status }}：{{ item.count }}
       </span>
     </p>
+
+    <FirstAssessPanel
+      v-if="meta.key === 'growth_monitor' || meta.key === 'tree_register'"
+      ref="firstPanelRef"
+      :mode="meta.key === 'growth_monitor' ? 'growth' : 'register'"
+      @changed="reload"
+    />
 
     <form class="filter-bar" @submit.prevent="reload">
       <label v-for="field in filterFields" :key="field" class="filter-item">
@@ -48,7 +60,32 @@
       <tbody>
         <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
           <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
-          <td>{{ row.status }}</td>
+          <td>
+            <span>{{ row.status }}</span>
+            <span
+              v-if="meta.key === 'growth_monitor' && row.first_assess"
+              class="fa-inline-badge"
+              :class="row.first_assess.state === '已生效' ? 'badge-done' : row.first_assess.state === '已受理' ? 'badge-accept' : 'badge-wait'"
+              :data-testid="`row-receipt-state-${row.id}`"
+            >
+              回执{{ row.first_assess.state }}
+            </span>
+            <span
+              v-else-if="meta.key === 'growth_monitor' && row.is_first_measure"
+              class="fa-inline-badge badge-plain"
+              data-testid="row-first-measure-anchor"
+            >
+              首测待发起
+            </span>
+            <span
+              v-if="meta.key === 'tree_register' && row.first_check && row.first_check.verdict !== '无首测申请'"
+              class="fa-inline-badge"
+              :class="row.first_check.verdict === '已办结' ? 'badge-done' : 'badge-wait'"
+              :data-testid="`tree-first-check-${row.id}`"
+            >
+              首测核查：{{ row.first_check.verdict }}
+            </span>
+          </td>
           <td class="row-actions">
             <button
               v-for="action in meta.actions"
@@ -59,6 +96,33 @@
               @click="runAction(action, row)"
             >
               {{ action }}
+            </button>
+            <button
+              v-if="meta.key === 'growth_monitor'"
+              class="link fa-row-link"
+              type="button"
+              :data-testid="`first-receipt-row-${row.id}`"
+              @click="openRowReceipt(row)"
+            >
+              首测回执
+            </button>
+            <button
+              v-if="meta.key === 'growth_monitor'"
+              class="link fa-row-link"
+              type="button"
+              :data-testid="`first-evidence-row-${row.id}`"
+              @click="openRowEvidence(row)"
+            >
+              补测交数
+            </button>
+            <button
+              v-if="meta.key === 'tree_register'"
+              class="link fa-row-link"
+              type="button"
+              :data-testid="`tree-first-receipt-row-${row.id}`"
+              @click="openTreeRowReceipt(row)"
+            >
+              首测核查回执
             </button>
           </td>
         </tr>
@@ -96,6 +160,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 
+import FirstAssessPanel from '@/components/FirstAssessPanel.vue'
 import {
   createEntry,
   downloadEntries,
@@ -103,13 +168,31 @@ import {
   moduleMeta,
   runAction as applyAction,
 } from '@/api/backend-service'
-import type { EntryRow } from '@/data/types'
+import type { EntryRow, FirstAssessProjection } from '@/data/types'
+
+type FirstPanelExpose = {
+  refresh: () => Promise<void>
+  openReceipt: (receiptNo: string) => Promise<void>
+  openEvidenceForAnchor: (row: EntryRow) => Promise<void>
+  openTreeReceipt: (treeCode: string) => Promise<void>
+}
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
+const notice = ref<{ kind: 'info' | 'error'; text: string } | null>(null)
+const firstPanelRef = ref<FirstPanelExpose | null>(null)
+let noticeTimer: ReturnType<typeof setTimeout> | undefined
+
+function showNotice(kind: 'info' | 'error', text: string) {
+  notice.value = { kind, text }
+  if (noticeTimer) clearTimeout(noticeTimer)
+  noticeTimer = setTimeout(() => {
+    notice.value = null
+  }, 15000)
+}
 const filters = ref<Record<string, string>>({})
 const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
@@ -156,8 +239,10 @@ async function submitCreate() {
   try {
     const result = await createEntry(meta.key, createValues.value)
     if (!result.ok) throw new Error(result.message)
+    showNotice('info', result.message || `${meta.entity}已登记`)
     showCreate.value = false
     await reload()
+    await firstPanelRef.value?.refresh()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '登记失败'
   } finally {
@@ -170,10 +255,47 @@ async function runAction(action: string, row: EntryRow) {
   try {
     const result = await applyAction(meta.key, Number(row.id), action)
     if (!result.ok) throw new Error(result.message)
+    showNotice('info', result.message)
     await reload()
+    if (meta.key === 'growth_monitor') {
+      await firstPanelRef.value?.refresh()
+      // 首测自动记录的「提交评估」是状态化回执入口：直接打开回执，
+      // 让原办理人在浏览器中断后也能立刻分清「已生效」还是「仍缺实测」。
+      const projection = result.entry?.first_assess as FirstAssessProjection | null | undefined
+      if (projection?.receipt_no) {
+        await firstPanelRef.value?.openReceipt(projection.receipt_no)
+      }
+    } else if (meta.key === 'tree_register') {
+      await firstPanelRef.value?.refresh()
+    }
   } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '操作失败'
+    const message = error instanceof Error ? error.message : '操作失败'
+    errorMessage.value = message
+    showNotice('error', message)
   }
+}
+
+async function openRowReceipt(row: EntryRow) {
+  const receiptNo = row.first_assess?.receipt_no
+  if (receiptNo) {
+    await firstPanelRef.value?.openReceipt(receiptNo)
+    return
+  }
+  if (row.is_first_measure) {
+    // 自动首测记录尚未发起：等价于点击「提交评估」，生成回执后自动打开。
+    await runAction('提交评估', row)
+    return
+  }
+  showNotice('info', '该记录不是建档自动生成的首测记录，没有对应的首测评估回执')
+}
+
+async function openRowEvidence(row: EntryRow) {
+  await firstPanelRef.value?.openEvidenceForAnchor(row)
+}
+
+async function openTreeRowReceipt(row: EntryRow) {
+  const treeCode = String(row['古树编号'] ?? '')
+  if (treeCode) await firstPanelRef.value?.openTreeReceipt(treeCode)
 }
 
 let requestNumber = 0
@@ -192,3 +314,37 @@ async function reload() {
 
 onMounted(reload)
 </script>
+
+<style scoped>
+.notice-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin: 4px 0 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.6;
+  border: 1px solid transparent;
+}
+.notice-banner.info { background: #e8f1ff; border-color: #b6d0ff; color: #15499e; }
+.notice-banner.error { background: #fef3f2; border-color: #fecdca; color: #b42318; }
+.notice-banner .link { white-space: nowrap; font-size: 12px; }
+.fa-inline-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.fa-inline-badge.badge-wait { background: #fef3c7; color: #92400e; }
+.fa-inline-badge.badge-accept { background: #dbeafe; color: #1d4ed8; }
+.fa-inline-badge.badge-done { background: #dcfce7; color: #166534; }
+.fa-inline-badge.badge-plain { background: #eef2f7; color: #475569; }
+.fa-row-link { margin-left: 8px; white-space: nowrap; font-size: 12.5px; }
+.row-actions { flex-wrap: wrap; }
+</style>

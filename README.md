@@ -23,6 +23,56 @@
 └── docker-compose.yml
 ```
 
+## 首测评估回执闭环（生长监测 × 古树登记）
+
+古树登记「确认建档」后，跨模块编排会为该树生成一条 `GROW-AUTO-{档案id}` 自动首测记录，
+其 `新梢长度=待首次监测`、`监测日期=待排期`，只是待办任务，不是实测数据。
+首测评估不再允许一点「提交评估」就直接变成「已评估」，而是走一份持久化的**首测评估回执**
+（存储于 `first_assess_applications` 表，服务在 `backend/app/services/first_assessment.py`）：
+
+```text
+GROW-AUTO 自动记录（待排期/待首次监测）
+   │  巡护员点「提交评估」（幂等，重试返回同一回执）
+   ▼
+回执 FA{日期}-{序号}：等待实测
+   │  同岗补测人员交回同树当天数据（新梢长度 或 胸径CM）
+   │  · 数值必须能从「17cm / 17 厘米 / 186.5」解析为正数
+   │  · 「待首次监测/待排期」等占位文本拒绝
+   │  · 必须是本树已登记记录，邻树记录与自动锚点自身一律拒绝
+   ▼
+已受理（回执绑定唯一一份真实观测，生长监测行状态镜像为「已受理」）
+   │  原发起巡护员 / 接班巡护员确认（再次点「提交评估」或 confirm 接口，幂等）
+   ▼
+已生效 / 已评估：结论与唯一观测锁定；古树登记侧判定「已办结」
+   生效后迟到的测量只进入 late_receipts 留档，绝不替换结论所用测量
+```
+
+交班人从古树登记页进入时，每行带 `first_check.verdict`：
+
+- `已办结`：回执已生效并绑定实测，只需查看结论与依据；
+- `待接班继续`：回执仍在等待实测/已受理，接班人通过「接班延续」记录到同一回执，
+  直接交数/确认，**不会发起第二次评估**。
+
+主要接口（均在通用资源路由之前注册）：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/growth_monitor/{id}/actions` `{"action":"提交评估"}` | 首测自动记录上的状态化入口：发起/受理后确认/生效后幂等回放 |
+| GET | `/api/first-assess/applications?tree_code=&state=` | 回执列表 |
+| GET | `/api/first-assess/applications/{receipt_no}` | 回执详情（含实测依据、结论、流转记录、后到数据） |
+| POST | `/api/first-assess/initiate` | 按 `growth_id` 或 `tree_code` 发起（幂等） |
+| POST | `/api/first-assess/applications/{no}/evidence` | 交回实测：`value` 直接登记新观测，或 `entry_id` 引用已登记测量 |
+| POST | `/api/first-assess/applications/{no}/confirm` | 确认结论生效（缺实测时返回 `ok:false`；重复确认不产生新结论） |
+| POST | `/api/first-assess/applications/{no}/handover` | 接班人登记延续同一回执 |
+| GET | `/api/first-assess/tree/{tree_code}` | 古树接续视图（登记档案 + 全部回执 + 办结判定） |
+
+此外，普通 `POST /api/growth_monitor`、`POST /api/trunk_measure` 登记真实数值时，
+会自动关联本树唯一未办结回执（补录人走常规登记入口也能对上两个入口）。
+前端在「生长监测」与「古树登记」页内置 `FirstAssessPanel` 回执工作台、
+实测交回表单与回执详情弹窗，关键元素带 `data-testid`（如 `first-assess-panel`、
+`action-{id}-提交评估`、`first-evidence-value`、`first-receipt-modal`、
+`tree-first-check-{id}`）。回归测试见 `backend/tests/test_first_assessment.py`。
+
 ## 启动
 
 ### 后端
